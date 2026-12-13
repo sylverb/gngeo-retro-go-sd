@@ -21,6 +21,7 @@
 #include "neo_pvc.h"
 #include "gw_malloc.h"
 #include "neo_flash_ro.h"
+#include "neo_pieces.h"
 
 #ifndef HOST_BUILD
 #include "gw_core_bridge.h"
@@ -36,12 +37,14 @@ void wdog_refresh(void);
 
 /* Typical OSPI smallest erase — payloads are rounded up when programmed. */
 #define NEO_FLASH_ERASE_ALIGN  4096u
+/* the fix layer's conversion block (ensure_sfix): whole 32-byte characters */
+#define SFIX_BLOCK 8192u
 
 /* Shared system blobs that must remain in the cache with any game
  * (UniBIOS + converted sfix + 000-lo). Loaded after the cart in bind, so
  * reserve them up-front when sizing a game. */
 #define NEO_BIOS_FLASH_BYTES   (0x20000u + 0x20000u + 0x10000u)
-static char zip_err[64];
+static char zip_err[160];
 
 const char *neo_zip_flash_last_error(void)
 {
@@ -69,6 +72,16 @@ static void zip_set_err(const char *msg)
  */
 
 static ROM_DEF s_auto_drv;
+
+/* Indexed sprites (tools/neo_tile_index.py, neo_pieces.h): the zip has
+ * tiles.uniq (the distinct tiles, interleaved, 128 bytes each) and
+ * tiles.index (a uint32 a tile number) instead of the sprite chips. */
+static struct {
+    int on;
+    uint32_t uniq_sz, uniq_crc, idx_sz, idx_crc;
+} s_tidx;
+#define TIDX_UNIQ "tiles.uniq"
+#define TIDX_INDEX "tiles.index"
 
 typedef struct {
     char name[32];
@@ -300,19 +313,85 @@ static int append_rom_files(ROM_DEF *drv, const neo_chip_t *arr, int n,
     return 1;
 }
 
+/*
+ * Carts whose 2 MiB sprite chips are mapped in two halves (MAME ROM_LOAD16_BYTE
+ * + ROM_CONTINUE): pair k (C1/C2, C3/C4) sits at k * 0x200000 of the
+ * interleaved region, and a 2 MiB chip's second half 0x400000 above its
+ * first; a smaller chip is whole at its base. The region is 0x600000, or
+ * 0x800000 when C3/C4 are split too; what no chip covers is empty. Laid
+ * back to back (as every other cart), the second halves land 2 MiB low
+ * and their tiles are garbage (Viewpoint's backgrounds). The carts: kotm2
+ * 039, sengoku2 040, 3countb 043, aof 044, fatfury2 047, viewpoin 051,
+ * ssideki 052, wh1 053 (MAME neogeo.cpp; their clones use the same chips).
+ *
+ * Only the chips as MAME dumps them (also FBNeo's, and old MAME's .bin
+ * names) are in that order; other dumps of these carts come with the
+ * halves already moved (NeoRAGE: its aof C1 holds MAME C1's first half and
+ * C3's first half), so laid back to back they are right, and moving their
+ * halves scrambles them. The data cannot tell the two apart (the same
+ * 1 MiB blocks in another order), so MAME's chips are recognised by the
+ * CRC of their C1, one per cart.
+ */
+static int s_crom_split;
+/* One of those carts in another dump (halves already moved), laid back to
+ * back: its tiles are cached under their own names ("cl", "sprl"), so a
+ * copy an older core cached with the halves moved (scrambled) is not used. */
+static int s_crom_lin;
+
+static int crom_split_ngh(const char *c1_name)
+{
+    static const char ngh[][4] = { "039", "040", "043", "044", "047", "051", "052", "053" };
+    unsigned i;
+    if (!c1_name || c1_name[3] != '-')
+        return 0;
+    for (i = 0; i < sizeof(ngh) / sizeof(ngh[0]); i++)
+        if (!memcmp(c1_name, ngh[i], 3))
+            return 1;
+    return 0;
+}
+
+static int crom_split_cart(uint32_t c1_crc)
+{
+    static const uint32_t mame_c1[] = {
+        0x6d1c4aa9u,    /* 039-c1.c1 kotm2 */
+        0xfaa8ea99u,    /* 040-c1.c1 sengoku2 */
+        0xbad2d67fu,    /* 043-c1.c1 3countb */
+        0xddab98a7u,    /* 044-c1.c1 aof */
+        0xf72a939eu,    /* 047-c1.c1 fatfury2 */
+        0xd624c132u,    /* 051-c1.c1 viewpoin */
+        0x53e1c002u,    /* 052-c1.c1 ssideki */
+        0x85eb5bceu,    /* 053-c1.c1 wh1 */
+    };
+    unsigned i;
+    for (i = 0; i < sizeof(mame_c1) / sizeof(mame_c1[0]); i++)
+        if (c1_crc == mame_c1[i])
+            return 1;
+    return 0;
+}
+
 static int append_crom_pairs(ROM_DEF *drv, const neo_chip_t *c, int nc,
                              uint32_t *tiles_out)
 {
-    uint32_t off = 0;
+    uint32_t off = 0, split_end = 0;
     int i;
     if (nc < 2 || (nc & 1))
         return 0;
+    s_crom_split = nc <= 4 && crom_split_cart(c[0].crc);
+    s_crom_lin = nc <= 4 && !s_crom_split && crom_split_ngh(c[0].name);
     for (i = 0; i < nc; i += 2) {
         uint32_t sz = c[i].size;
         if (c[i + 1].size != sz)
             return 0;
         if (drv->nb_romfile + 2 > 32)
             return 0;
+        if (s_crom_split) {
+            /* pair k at k * 0x200000; ensure_tiles places the halves */
+            uint32_t end;
+            off = (uint32_t)(i / 2) * 0x200000u;
+            end = (sz == 0x200000u) ? off + 0x600000u : off + sz * 2u;
+            if (end > split_end)
+                split_end = end;
+        }
         /* even plane */
         memset(&drv->rom[drv->nb_romfile], 0, sizeof(drv->rom[0]));
         {
@@ -341,6 +420,8 @@ static int append_crom_pairs(ROM_DEF *drv, const neo_chip_t *c, int nc,
         drv->nb_romfile++;
         off += sz * 2u;
     }
+    if (s_crom_split)
+        off = split_end;
     if (tiles_out)
         *tiles_out = off;
     return 1;
@@ -355,6 +436,7 @@ static const ROM_DEF *rom_def_from_zip(neo_zip_t *z, const char *stem)
     uint32_t psz = 0, msz = 0, vsz = 0, ssz = 0, csz = 0;
 
     memset(&s_auto_drv, 0, sizeof(s_auto_drv));
+    memset(&s_tidx, 0, sizeof(s_tidx));
     {
         size_t len = stem ? strlen(stem) : 0;
         if (len >= sizeof(s_auto_drv.name))
@@ -379,6 +461,16 @@ static const ROM_DEF *rom_def_from_zip(neo_zip_t *z, const char *stem)
         int idx = 0;
         if (!neo_zip_stat(z, fi, name, sizeof(name), &sz, &crc))
             continue;
+        if (strcmp(name, TIDX_UNIQ) == 0) {
+            s_tidx.uniq_sz = sz;
+            s_tidx.uniq_crc = crc;
+            continue;
+        }
+        if (strcmp(name, TIDX_INDEX) == 0) {
+            s_tidx.idx_sz = sz;
+            s_tidx.idx_crc = crc;
+            continue;
+        }
         chip = parse_neo_chip(name, &idx);
         if (!chip)
             continue;
@@ -403,7 +495,25 @@ static const ROM_DEF *rom_def_from_zip(neo_zip_t *z, const char *stem)
         }
     }
 
-    if (np < 1 || nm < 1 || ns < 1 || nv < 1 || nc < 2) {
+    /* Sprite chips but no fix-layer chip: an encrypted set (CMC42/CMC50,
+     * with SMA/PVC/PCM2 on some). Its fix layer is inside the scrambled
+     * sprite chips, which the device cannot unscramble (each word moves
+     * across the whole region); tools/decrypt_neogeo_zip does it on a PC.
+     * Lines of at most 39 characters, the error screen's width. */
+    if (nc >= 2 && ns < 1) {
+        char msg[sizeof(zip_err)];
+        snprintf(msg, sizeof(msg),
+                 "This ROM is encrypted (%s.zip).\n"
+                 "Decrypt it first on a PC with\n"
+                 "tools/decrypt_neogeo_zip, then copy\n"
+                 "%s_dec.zip to /roms/neogeo/", stem, stem);
+        zip_set_err(msg);
+        printf("neo_zip: encrypted set (c=%d, no s): decrypt with tools/decrypt_neogeo_zip\n", nc);
+        return NULL;
+    }
+    s_tidx.on = nc == 0 && s_tidx.uniq_sz && !(s_tidx.uniq_sz & 127u) &&
+                s_tidx.idx_sz && !(s_tidx.idx_sz & 3u);
+    if (np < 1 || nm < 1 || ns < 1 || nv < 1 || (nc < 2 && !s_tidx.on)) {
         zip_set_err("zip missing p/m/s/v/c");
         printf("neo_zip: auto-detect fail p=%d m=%d s=%d v=%d c=%d\n",
                np, nm, ns, nv, nc);
@@ -450,7 +560,7 @@ static const ROM_DEF *rom_def_from_zip(neo_zip_t *z, const char *stem)
                              &msz, 0) ||
             !append_rom_files(&s_auto_drv, v, nv, REGION_AUDIO_DATA_1,
                              &vsz, 0) ||
-            !append_crom_pairs(&s_auto_drv, c, nc, &csz)) {
+            (!s_tidx.on && !append_crom_pairs(&s_auto_drv, c, nc, &csz))) {
             zip_set_err("ROM_DEF overflow");
             return NULL;
         }
@@ -460,6 +570,13 @@ static const ROM_DEF *rom_def_from_zip(neo_zip_t *z, const char *stem)
     s_auto_drv.romsize[REGION_FIXED_LAYER_CARTRIDGE] = ssz;
     s_auto_drv.romsize[REGION_AUDIO_CPU_CARTRIDGE] = msz;
     s_auto_drv.romsize[REGION_AUDIO_DATA_1] = vsz;
+    if (s_tidx.on) {
+        s_crom_split = 0;
+        s_crom_lin = 0;
+        csz = (s_tidx.idx_sz / 4u) * 128u;   /* every tile number */
+        printf("neo_zip: indexed sprites: %u tiles, %u distinct\n",
+               (unsigned)(s_tidx.idx_sz / 4u), (unsigned)(s_tidx.uniq_sz / 128u));
+    }
     s_auto_drv.romsize[REGION_SPRITES] = csz;
 
     printf("neo_zip: auto '%s' p=%u m=%u s=%u v=%u c=%u files=%u\n",
@@ -602,6 +719,9 @@ static uint32_t s_prog_since_paint;
 static uint8_t s_prog_last_pct;
 static uint8_t s_prog_step;   /* 1..s_prog_steps while caching */
 static uint8_t s_prog_steps;
+/* Set when the plan did not look the small blobs up (prog_plan): a cache
+ * hit found later is credited to the progress then. */
+static uint8_t s_prog_credit_hits;
 static uint8_t s_page[256];
 static uint32_t s_page_used;
 
@@ -704,6 +824,16 @@ static int prog_bump(uint32_t n)
     return prog_redraw(s_prog_since_paint >= (64u * 1024u));
 }
 
+/* A blob found cached at load time that the plan counted as to-do. */
+static void prog_credit_hit(uint32_t n)
+{
+    if (!s_prog_credit_hits)
+        return;
+    s_prog_done += n;
+    if (s_prog_done > s_prog_total && s_prog_total)
+        s_prog_done = s_prog_total;
+}
+
 static void prog_finish(void)
 {
     if (s_prog_total)
@@ -724,6 +854,37 @@ static int key_hit(const char *stem, const char *suf, uint32_t expect,
     return (hit && got == expect) ? 1 : 0;
 }
 
+/* key_hit for a region cached as pieces (pieces_lookup's keys, its map
+ * and the shared fill pieces): the pieces in order, stopping at the first
+ * one missing */
+static int key_hit_pieces(const char *stem, const char *suf, uint32_t total,
+                          const char *kind)
+{
+    char key[48], k[64];
+    uint32_t off, got = 0, n = (total + NEO_PIECE - 1u) / NEO_PIECE;
+    const uint16_t *m;
+    int i;
+
+    if (total <= NEO_PIECE)
+        return key_hit(stem, suf, total, kind);
+    make_key(key, sizeof(key), stem, suf, kind);
+    snprintf(k, sizeof(k), "%s.map", key);
+    m = (const uint16_t *)lookup_data_in_flash(k, &got);
+    if (m && got != n * 2u)
+        m = NULL;
+    for (i = 0, off = 0; off < total; i++, off += NEO_PIECE) {
+        uint32_t want = total - off < NEO_PIECE ? total - off : NEO_PIECE;
+        if (m && m[i] != 0xffffu)
+            snprintf(k, sizeof(k), "neogeo/fill/%02x.%u", m[i] & 0xff, (unsigned)want);
+        else
+            snprintf(k, sizeof(k), "%s.%d", key, i);
+        got = 0;
+        if (!lookup_data_in_flash(k, &got) || got != want)
+            return 0;
+    }
+    return 1;
+}
+
 static int count_rom_files(const ROM_DEF *drv, uint8_t region)
 {
     int i, n = 0;
@@ -741,18 +902,29 @@ static void prog_plan(const ROM_DEF *drv, const char *stem)
     uint32_t p = drv->romsize[REGION_MAIN_CPU_CARTRIDGE];
     uint32_t m = drv->romsize[REGION_AUDIO_CPU_CARTRIDGE];
     uint32_t v = drv->romsize[REGION_AUDIO_DATA_1];
-    uint32_t tiles = drv->romsize[REGION_SPRITES];
+    uint32_t tiles = s_tidx.on ? s_tidx.uniq_sz + s_tidx.idx_sz
+                               : drv->romsize[REGION_SPRITES];
     uint32_t sfix = drv->romsize[REGION_FIXED_LAYER_CARTRIDGE];
     uint32_t gfix = sfix >> 5;
-    uint32_t spr = (tiles >> 11) * 4u;
+    uint32_t spr = s_tidx.on ? ((s_tidx.uniq_sz / 128u + 15u) >> 4) * 4u
+                             : (tiles >> 11) * 4u;
+    /* A lookup marks a blob in use for the whole session, and the firmware
+     * never erases one in use. So until the program and the tiles are known
+     * to be cached (stored first, see neo_zip_flash_load), the other blobs
+     * are not looked up here: a copy cached by an earlier try would block
+     * runs those need. They are counted as to-do, and credited if found. */
     int hit_p = key_hit(stem, "p2", p, NULL);
-    int hit_m = key_hit(stem, "m", m, NULL);
-    int hit_v = key_hit(stem, "v", v, NULL);
-    int hit_s = key_hit(stem, "s", sfix, NULL) &&
+    int hit_c = hit_p &&
+                (s_tidx.on ? key_hit_pieces(stem, "cu", s_tidx.uniq_sz, NULL) &&
+                             key_hit_pieces(stem, "ci", s_tidx.idx_sz, NULL)
+                           : key_hit_pieces(stem, s_crom_lin ? "cl" : "c", tiles, NULL)) &&
+                key_hit(stem, s_crom_lin ? "sprl" : "spr", spr, NULL);
+    int hit_m = hit_c && key_hit(stem, "m", m, NULL);
+    int hit_v = hit_c && key_hit_pieces(stem, "v", v, NULL);
+    int hit_s = hit_c && key_hit(stem, "s", sfix, NULL) &&
                 key_hit(stem, "gfix", gfix, NULL);
-    int hit_c = key_hit(stem, "c", tiles, NULL) &&
-                key_hit(stem, "spr", spr, NULL);
 
+    s_prog_credit_hits = !hit_c;
     s_prog_done = 0;
     s_prog_total = p + m + v + sfix + gfix + tiles + spr;
     s_prog_since_paint = 0;
@@ -787,9 +959,10 @@ static void prog_plan(const ROM_DEF *drv, const char *stem)
     if (hit_c)
         s_prog_done += tiles + spr;
     else {
-        /* One step per CROM plane (even+odd) + spr_usage. */
+        /* One step per CROM plane (even+odd) + spr_usage; indexed: the
+         * distinct tiles, the index, spr_usage. */
         s_prog_steps = (uint8_t)(s_prog_steps +
-            count_rom_files(drv, REGION_SPRITES) + 1);
+            (s_tidx.on ? 3 : count_rom_files(drv, REGION_SPRITES) + 1));
     }
 
     if (s_prog_done > s_prog_total)
@@ -879,19 +1052,36 @@ static uint32_t neo_flash_max_game_bytes(void)
 }
 
 /* Erase-aligned weight of one cart (each region is its own flash blob). */
-static uint32_t neo_flash_game_weight(const ROM_DEF *drv)
+/* The least flash a set can take: the sprite and sample pieces of one
+ * byte value are shared (pieces_t), which is only known once the data is
+ * read, so they count as one piece each here; a set that does not fit
+ * after all fails in the copy, with the same error. */
+static uint32_t neo_flash_min_bytes(uint32_t p, uint32_t m, uint32_t v,
+                                    uint32_t sfix, uint32_t tiles)
 {
-    uint32_t p = drv->romsize[REGION_MAIN_CPU_CARTRIDGE];
-    uint32_t m = drv->romsize[REGION_AUDIO_CPU_CARTRIDGE];
-    uint32_t v = drv->romsize[REGION_AUDIO_DATA_1];
-    uint32_t tiles = drv->romsize[REGION_SPRITES];
-    uint32_t sfix = drv->romsize[REGION_FIXED_LAYER_CARTRIDGE];
     uint32_t gfix = sfix >> 5;
     uint32_t spr = (tiles >> 11) * 4u;
 
-    return flash_align_erase(p) + flash_align_erase(m) + flash_align_erase(v) +
+    return flash_align_erase(p) + flash_align_erase(m) +
+           flash_align_erase(v < NEO_PIECE ? v : NEO_PIECE) +
            flash_align_erase(sfix) + flash_align_erase(gfix) +
-           flash_align_erase(tiles) + flash_align_erase(spr);
+           flash_align_erase(tiles < NEO_PIECE ? tiles : NEO_PIECE) +
+           flash_align_erase(spr);
+}
+
+static uint32_t neo_flash_game_weight(const ROM_DEF *drv)
+{
+    if (s_tidx.on)            /* distinct tiles: none of one value to share */
+        return neo_flash_min_bytes(drv->romsize[REGION_MAIN_CPU_CARTRIDGE],
+                                   drv->romsize[REGION_AUDIO_CPU_CARTRIDGE],
+                                   drv->romsize[REGION_AUDIO_DATA_1],
+                                   drv->romsize[REGION_FIXED_LAYER_CARTRIDGE], 0) +
+               flash_align_erase(s_tidx.uniq_sz) + flash_align_erase(s_tidx.idx_sz);
+    return neo_flash_min_bytes(drv->romsize[REGION_MAIN_CPU_CARTRIDGE],
+                               drv->romsize[REGION_AUDIO_CPU_CARTRIDGE],
+                               drv->romsize[REGION_AUDIO_DATA_1],
+                               drv->romsize[REGION_FIXED_LAYER_CARTRIDGE],
+                               drv->romsize[REGION_SPRITES]);
 }
 #endif /* !HOST_BUILD */
 
@@ -908,6 +1098,281 @@ static void stream_abort(flash_stream_t *st)
 {
     page_reset();
     store_data_abort(st);
+}
+
+/* ---- a region cached as pieces (neo_pieces.h) ------------------------
+ *
+ * split: pieces of NEO_PIECE bytes keyed "<key>.<i>"; else one blob keyed
+ * "<key>". pieces_lookup finds the cached pieces in order and stops at the
+ * first missing one (a lookup marks a piece in use: one looked up past a
+ * gap could block the run the rebuilt ones need). The bytes are then
+ * produced from the start again; pieces_append drops the ones of pieces
+ * already cached and stores the rest, one stream at a time.
+ *
+ * A piece of one byte value throughout (unprogrammed EPROM space: mslug4's
+ * sprites have 12.5 MiB of 0x00 and 0xFF pieces, preisle2's 4 MiB) is not
+ * stored with the region: every such piece of every game points to one
+ * shared blob of that value ("neogeo/fill/<value>.<size>"). A piece is
+ * only written once a byte differs, so a fill piece costs no flash write.
+ * The region's map blob ("<key>.map", one 16-bit entry a piece: the value,
+ * or PIECE_OWN) says which pieces are shared, for the launches after; a
+ * region without fill pieces has none. */
+#define PIECE_OWN 0xffffu
+
+typedef struct {
+    flash_stream_t st;
+    char key[48];
+    uint32_t total, done, psize;
+    int n, first_write, cur;          /* cur: the piece being stored, or -1 */
+    const uint8_t **piece;            /* cap entries: the caller's table */
+    int cap;
+    uint16_t *map;                    /* split regions: fill pieces allowed */
+    int open, fill, any_fill;         /* fill: the current piece's value, -1 none yet */
+    uint32_t fill_len;                /* its bytes so far, all `fill`, not written */
+} pieces_t;
+
+static uint16_t s_map_c[NEO_TILE_PIECES], s_map_v[NEO_PCM_PIECES];
+
+/* a region's table: the read tables themselves for C and V
+ * (neo_pieces.h), one entry for a region cached whole */
+static void pieces_init(pieces_t *pw, const uint8_t **table, int cap)
+{
+    memset(pw, 0, sizeof(*pw));
+    pw->piece = table;
+    pw->cap = cap;
+    pw->cur = -1;
+    if (table == neo_tile_piece)
+        pw->map = s_map_c;
+    else if (table == neo_pcm_piece)
+        pw->map = s_map_v;
+}
+
+static uint32_t pieces_size(const pieces_t *pw, int i)
+{
+    uint32_t off = (uint32_t)i * pw->psize;
+    uint32_t left = pw->total - off;
+    return left < pw->psize ? left : pw->psize;
+}
+
+static void pieces_key(const pieces_t *pw, int i, char *out, size_t out_sz)
+{
+    if (pw->psize >= pw->total)
+        snprintf(out, out_sz, "%s", pw->key);
+    else
+        snprintf(out, out_sz, "%s.%d", pw->key, i);
+}
+
+static void fill_key(int value, uint32_t size, char *out, size_t out_sz)
+{
+    snprintf(out, out_sz, "neogeo/fill/%02x.%u", value & 0xff, (unsigned)size);
+}
+
+static uint8_t s_fill[256];
+
+static int append_fill(flash_stream_t *st, int value, uint32_t n)
+{
+    memset(s_fill, value, sizeof(s_fill));
+    while (n) {
+        uint32_t k = n < sizeof(s_fill) ? n : (uint32_t)sizeof(s_fill);
+        if (!append_bytes(st, s_fill, k))
+            return 0;
+        n -= k;
+    }
+    return 1;
+}
+
+/* the shared blob of `size` bytes of `value`: cached, or stored now */
+static const uint8_t *fill_blob(int value, uint32_t size)
+{
+    char k[48];
+    uint32_t got = 0;
+    const uint8_t *hit;
+    flash_stream_t st;
+
+    fill_key(value, size, k, sizeof(k));
+    hit = lookup_data_in_flash(k, &got);
+    if (hit && got == size)
+        return hit;
+    memset(&st, 0, sizeof(st));
+    if (!stream_begin(&st, k, size))
+        return NULL;
+    if (!append_fill(&st, value, size)) {
+        stream_abort(&st);
+        return NULL;
+    }
+    return stream_finish(&st);
+}
+
+/* 1 when every piece is cached */
+static int pieces_lookup(pieces_t *pw, const char *key, uint32_t total, int split)
+{
+    int i;
+    const uint16_t *m = NULL;
+
+    pieces_init(pw, pw->piece, pw->cap);
+    snprintf(pw->key, sizeof(pw->key), "%s", key);
+    pw->total = total;
+    pw->psize = split && total > NEO_PIECE ? NEO_PIECE : (total ? total : 1u);
+    pw->n = (int)((total + pw->psize - 1u) / pw->psize);
+    if (pw->n > pw->cap) {
+        pw->n = 0;                    /* larger than the address space */
+        return 0;
+    }
+    if (pw->psize >= pw->total)
+        pw->map = NULL;               /* one blob: nothing to share */
+    if (pw->map) {
+        char k[64];
+        uint32_t got = 0;
+        const uint8_t *hit;
+        snprintf(k, sizeof(k), "%s.map", key);
+        hit = lookup_data_in_flash(k, &got);
+        if (hit && got == (uint32_t)pw->n * 2u)
+            m = (const uint16_t *)hit;
+    }
+    for (i = 0; i < pw->n; i++)
+        pw->piece[i] = NULL;
+    for (i = 0; i < pw->n; i++) {
+        char k[64];
+        uint32_t got = 0, want = pieces_size(pw, i);
+        const uint8_t *hit;
+        if (m && m[i] != PIECE_OWN)
+            fill_key(m[i], want, k, sizeof(k));
+        else
+            pieces_key(pw, i, k, sizeof(k));
+        hit = lookup_data_in_flash(k, &got);
+        if (!hit || got != want)
+            break;
+        pw->piece[i] = hit;
+        if (pw->map) {
+            pw->map[i] = m ? m[i] : PIECE_OWN;
+            if (pw->map[i] != PIECE_OWN)
+                pw->any_fill = 1;
+        }
+    }
+    pw->first_write = i;
+    return i == pw->n;
+}
+
+/* all n bytes equal to v */
+static int all_bytes(const uint8_t *p, uint32_t n, uint8_t v)
+{
+    uint32_t w = v * 0x01010101u;
+    while (n && ((uintptr_t)p & 3u)) {
+        if (*p++ != v)
+            return 0;
+        n--;
+    }
+    for (; n >= 4; n -= 4, p += 4)
+        if (*(const uint32_t *)p != w)
+            return 0;
+    while (n--)
+        if (*p++ != v)
+            return 0;
+    return 1;
+}
+
+static int piece_open(pieces_t *pw, int i)
+{
+    char k[64];
+    pieces_key(pw, i, k, sizeof(k));
+    memset(&pw->st, 0, sizeof(pw->st));
+    if (!stream_begin(&pw->st, k, pieces_size(pw, i))) {
+        zip_set_err("ROM too large for flash");
+        return 0;
+    }
+    pw->open = 1;
+    if (pw->fill_len && !append_fill(&pw->st, pw->fill, pw->fill_len))
+        return 0;
+    pw->fill_len = 0;
+    return 1;
+}
+
+static int pieces_append(pieces_t *pw, const uint8_t *buf, uint32_t len)
+{
+    while (len) {
+        int i = (int)(pw->done / pw->psize);
+        uint32_t end = (uint32_t)i * pw->psize + pieces_size(pw, i);
+        uint32_t take = end - pw->done;
+        if (take > len)
+            take = len;
+        if (i >= pw->n)
+            return 0;
+        if (i >= pw->first_write) {
+            if (pw->cur != i) {
+                pw->cur = i;
+                pw->open = 0;
+                pw->fill = -1;
+                pw->fill_len = 0;
+                if (!pw->map && !piece_open(pw, i))
+                    return 0;
+            }
+            if (!pw->open) {
+                if (pw->fill < 0)
+                    pw->fill = buf[0];
+                if (all_bytes(buf, take, (uint8_t)pw->fill))
+                    pw->fill_len += take;
+                else if (!piece_open(pw, i))
+                    return 0;
+            }
+            if (pw->open && !append_bytes(&pw->st, buf, take))
+                return 0;
+        }
+        pw->done += take;
+        buf += take;
+        len -= take;
+        if (pw->done == end && pw->cur == i) {
+            if (pw->open) {
+                pw->piece[i] = stream_finish(&pw->st);
+                if (pw->map)
+                    pw->map[i] = PIECE_OWN;
+            } else {
+                pw->piece[i] = fill_blob(pw->fill, pieces_size(pw, i));
+                pw->map[i] = (uint16_t)pw->fill;
+                pw->any_fill = 1;
+            }
+            pw->cur = -1;
+            pw->open = 0;
+            if (!pw->piece[i]) {
+                zip_set_err("flash finish failed");
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static void pieces_abort(pieces_t *pw)
+{
+    if (pw->cur >= 0 && pw->open)
+        stream_abort(&pw->st);
+    pw->cur = -1;
+    pw->open = 0;
+}
+
+/* 1 when all pieces are stored or cached; stores the map of a region
+ * rebuilt with fill pieces */
+static int pieces_complete(pieces_t *pw)
+{
+    int i;
+    if (pw->done != pw->total && pw->first_write < pw->n)
+        return 0;
+    for (i = 0; i < pw->n; i++)
+        if (!pw->piece[i])
+            return 0;
+    if (pw->map && pw->any_fill && pw->first_write < pw->n) {
+        char k[64];
+        flash_stream_t st;
+        snprintf(k, sizeof(k), "%s.map", pw->key);
+        memset(&st, 0, sizeof(st));
+        if (!stream_begin(&st, k, (uint32_t)pw->n * 2u) ||
+            !append_bytes(&st, pw->map, (uint32_t)pw->n * 2u) ||
+            !stream_finish(&st)) {
+            stream_abort(&st);
+            zip_set_err("ROM too large for flash");
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static int zip_read_fully(neo_zip_file_t *f, void *dst, uint32_t expect)
@@ -938,7 +1403,7 @@ static neo_zip_file_t *zip_open_member(neo_zip_t *z, const char *name, uint32_t 
 }
 
 static int stream_members_raw(neo_zip_t *z, const ROM_DEF *drv, uint8_t region,
-                              flash_stream_t *st)
+                              pieces_t *pw)
 {
     int i;
     uint8_t buf[4096];
@@ -978,9 +1443,10 @@ static int stream_members_raw(neo_zip_t *z, const ROM_DEF *drv, uint8_t region,
                 zip_set_err("zip member short");
                 return 0;
             }
-            if (!append_bytes(st, buf, (uint32_t)r)) {
+            if (!pieces_append(pw, buf, (uint32_t)r)) {
                 neo_zip_fclose(f);
-                zip_set_err("flash append failed");
+                if (!zip_err[0])
+                    zip_set_err("flash append failed");
                 return 0;
             }
             if (!prog_bump((uint32_t)r)) {
@@ -996,37 +1462,27 @@ static int stream_members_raw(neo_zip_t *z, const ROM_DEF *drv, uint8_t region,
 
 static int ensure_raw_region(neo_zip_t *z, const ROM_DEF *drv, const char *stem,
                              const char *suf, uint8_t region, uint32_t expect,
-                             const uint8_t **out_ptr, uint32_t *out_sz)
+                             int split, pieces_t *pw)
 {
     char key[48];
-    uint32_t got = 0;
-    const uint8_t *hit;
-    flash_stream_t st;
 
     make_key(key, sizeof(key), stem, suf, NULL);
-    hit = lookup_data_in_flash(key, &got);
-    if (hit && got == expect) {
-        *out_ptr = hit;
-        *out_sz = got;
+    if (pieces_lookup(pw, key, expect, split)) {
+        prog_credit_hit(expect);
         return 1;
     }
-    memset(&st, 0, sizeof(st));
-    if (!stream_begin(&st, key, expect)) {
+    if (!pw->n) {
         zip_set_err("ROM too large for flash");
         return 0;
     }
-    if (!stream_members_raw(z, drv, region, &st)) {
-        stream_abort(&st);
+    if (!stream_members_raw(z, drv, region, pw) || !pieces_complete(pw)) {
+        pieces_abort(pw);
+        if (!zip_err[0])
+            zip_set_err("flash finish failed");
         return 0;
     }
-    hit = stream_finish(&st);
-    if (!hit) {
-        zip_set_err("flash finish failed");
-        return 0;
-    }
-    printf("neo_zip: cached %s (%u)\n", key, (unsigned)expect);
-    *out_ptr = hit;
-    *out_sz = expect;
+    printf("neo_zip: cached %s (%u, %d piece%s)\n", key, (unsigned)expect,
+           pw->n, pw->n == 1 ? "" : "s");
     return 1;
 }
 
@@ -1052,6 +1508,7 @@ static int ensure_sfix(neo_zip_t *z, const ROM_DEF *drv, const char *stem,
     hit_s = lookup_data_in_flash(key_s, &got_s);
     hit_g = lookup_data_in_flash(key_g, &got_g);
     if (hit_s && got_s == sfix_sz && hit_g && got_g == gfix_sz) {
+        prog_credit_hit(sfix_sz + gfix_sz);
         *s_out = hit_s;
         *s_sz = got_s;
         *g_out = hit_g;
@@ -1074,30 +1531,44 @@ static int ensure_sfix(neo_zip_t *z, const ROM_DEF *drv, const char *stem,
     if (!prog_next_file(sname))
         return 0;
 
-    sfix_buf = (uint8_t *)ram_malloc(sfix_sz);
-    gfix_usage = (uint8_t *)ram_calloc(1, gfix_sz);
-    if (!sfix_buf || !gfix_usage) {
-        zip_set_err("OOM staging sfix");
-        return 0;
-    }
-
-    fs = zip_open_member(z, sname, scrc);
-    if (!fs || !zip_read_fully(fs, sfix_buf, sfix_sz)) {
-        if (fs)
+    /* In blocks: the CMC sets' 512 KiB fix layer does not fit ram_emu at
+     * once, and the conversion is per 32-byte character. */
+    {
+        uint32_t blk = sfix_sz < SFIX_BLOCK ? sfix_sz : SFIX_BLOCK, off, n;
+        sfix_buf = (uint8_t *)ram_malloc(blk);
+        gfix_usage = (uint8_t *)ram_calloc(1, gfix_sz);
+        if (!sfix_buf || !gfix_usage) {
+            zip_set_err("OOM staging sfix");
+            return 0;
+        }
+        fs = zip_open_member(z, sname, scrc);
+        if (!fs) {
+            zip_set_err("sfix open failed");
+            return 0;
+        }
+        memset(&st, 0, sizeof(st));
+        if (!stream_begin(&st, key_s, sfix_sz)) {
             neo_zip_fclose(fs);
-        zip_set_err(fs ? "sfix read failed" : "sfix open failed");
-        return 0;
-    }
-    neo_zip_fclose(fs);
-    /* Convert is quick vs flash; attribute progress to the store below. */
-    convert_sfix_inplace(sfix_buf, (int)sfix_sz, gfix_usage);
-
-    memset(&st, 0, sizeof(st));
-    if (!stream_begin(&st, key_s, sfix_sz) ||
-        !append_bytes(&st, sfix_buf, sfix_sz)) {
-        stream_abort(&st);
-        zip_set_err("ROM too large for flash");
-        return 0;
+            zip_set_err("ROM too large for flash");
+            return 0;
+        }
+        for (off = 0; off < sfix_sz; off += n) {
+            n = sfix_sz - off < blk ? sfix_sz - off : blk;
+            if (!zip_read_fully(fs, sfix_buf, n)) {
+                neo_zip_fclose(fs);
+                stream_abort(&st);
+                zip_set_err("sfix read failed");
+                return 0;
+            }
+            convert_sfix_inplace(sfix_buf, (int)n, gfix_usage + (off >> 5));
+            if (!append_bytes(&st, sfix_buf, n)) {
+                neo_zip_fclose(fs);
+                stream_abort(&st);
+                zip_set_err("ROM too large for flash");
+                return 0;
+            }
+        }
+        neo_zip_fclose(fs);
     }
     hit_s = stream_finish(&st);
     if (!hit_s) {
@@ -1129,16 +1600,69 @@ static int ensure_sfix(neo_zip_t *z, const ROM_DEF *drv, const char *stem,
     return 1;
 }
 
+/* The sprite copy's RAM block: up to CROM_BLOCK bytes per chip read at a
+ * time, sized to what ram_emu has left (it shrinks rather than fails; the
+ * caller drops it with the rest of the cache-phase RAM). A multiple of 64,
+ * so a block of each chip makes whole tiles. */
+#define CROM_BLOCK 16384u
+
+static uint8_t *crom_block_alloc(uint32_t parts, uint32_t *block_out)
+{
+    uint32_t free_b = (uint32_t)ram_get_free_size();
+    uint32_t b = CROM_BLOCK;
+    uint8_t *p;
+
+    /* keep 4 KiB spare for whatever the zip reader still allocates */
+    while (b > 64u && (uint64_t)b * parts + 4096u > free_b)
+        b >>= 1;
+    p = (uint8_t *)ram_malloc(b * parts);
+    if (!p) {
+        zip_set_err("OOM sprite block");
+        return NULL;
+    }
+    *block_out = b;
+    return p;
+}
+
+static int crom_read(neo_zip_file_t *f, uint8_t *buf, uint32_t n)
+{
+    return neo_zip_fread(f, buf, (int)n) == (int)n;
+}
+
+/* Converts the n bytes of interleaved tile data at out (n a multiple of
+ * 128) in place, records the usage and appends them to the stream. */
+static int crom_put_tiles(uint8_t *out, uint32_t n, uint32_t *tileno,
+                          uint32_t *spr_usage, pieces_t *pw)
+{
+    uint32_t o;
+    for (o = 0; o < n; o += 128u, (*tileno)++)
+        spr_usage[*tileno >> 4] |= convert_one_tile(out + o, (int)*tileno);
+    return pieces_append(pw, out, n);
+}
+
 static int stream_crom_pair(neo_zip_t *z, const char *even_name, uint32_t even_crc,
                             const char *odd_name, uint32_t odd_crc,
-                            uint32_t file_size, uint32_t *spr_usage,
-                            uint32_t tile_base_index, flash_stream_t *st)
+                            uint32_t skip, uint32_t file_size, uint32_t *spr_usage,
+                            uint32_t tile_base_index, pieces_t *pw)
 {
+    /* streams file_size bytes of each chip from offset skip (a split
+     * chip's second half: the first is inflated again and dropped).
+     * A block of each chip at a time: an uncompressed zip member reads
+     * straight from the card, and 64 bytes from one chip then the other
+     * cost a seek each, ~half a million for 32 MiB (sengoku3_dec). */
     neo_zip_file_t *fe, *fo;
-    uint8_t even[64], odd[64], tile[128];
+    uint8_t *even, *odd, *out;
+    uint32_t block;
     uint32_t left = file_size;
     uint32_t tileno = tile_base_index;
     uint32_t odd_title_at;
+    int odd_title_shown = 0;
+
+    even = crom_block_alloc(4u, &block);   /* even + odd + 2 x interleaved */
+    if (!even)
+        return 0;
+    odd = even + block;
+    out = odd + block;
 
     fe = zip_open_member(z, even_name, even_crc);
     fo = zip_open_member(z, odd_name, odd_crc);
@@ -1157,72 +1681,191 @@ static int stream_crom_pair(neo_zip_t *z, const char *even_name, uint32_t even_c
     }
     odd_title_at = file_size / 2u;
 
-    while (left) {
-        uint32_t chunk = left > 64 ? 64 : left;
-        uint32_t done_before = file_size - left;
-        int re, ro, i;
-        memset(even, 0, sizeof(even));
-        memset(odd, 0, sizeof(odd));
-        re = neo_zip_fread(fe, even, (int)chunk);
-        ro = neo_zip_fread(fo, odd, (int)chunk);
-        if (re != (int)chunk || ro != (int)chunk) {
+    while (skip) {
+        uint32_t chunk = skip > block ? block : skip;
+        if (!crom_read(fe, even, chunk) || !crom_read(fo, odd, chunk)) {
             neo_zip_fclose(fe);
             neo_zip_fclose(fo);
             zip_set_err("CROM short read");
             return 0;
         }
+        skip -= chunk;
+    }
 
-        if (done_before < odd_title_at &&
-            done_before + chunk >= odd_title_at) {
+    while (left) {
+        uint32_t chunk = left > block ? block : left;
+        uint32_t n = chunk * 2u, padded = (n + 127u) & ~127u;
+        uint32_t i;
+
+        if (!crom_read(fe, even, chunk) || !crom_read(fo, odd, chunk)) {
+            neo_zip_fclose(fe);
+            neo_zip_fclose(fo);
+            zip_set_err("CROM short read");
+            return 0;
+        }
+        for (i = 0; i < chunk; i++) {
+            out[i * 2u] = even[i];
+            out[i * 2u + 1u] = odd[i];
+        }
+        if (padded > n)                /* a short last tile, zero-filled */
+            memset(out + n, 0, padded - n);
+        if (!crom_put_tiles(out, padded, &tileno, spr_usage, pw)) {
+            neo_zip_fclose(fe);
+            neo_zip_fclose(fo);
+            if (!zip_err[0])
+                zip_set_err("tile append failed");
+            return 0;
+        }
+        left -= chunk;
+
+        if (!odd_title_shown && file_size - left >= odd_title_at) {
+            odd_title_shown = 1;
             if (!prog_next_file(odd_name)) {
                 neo_zip_fclose(fe);
                 neo_zip_fclose(fo);
                 return 0;
             }
         }
-
-        for (i = 0; i < (int)chunk; i++) {
-            tile[i * 2] = even[i];
-            tile[i * 2 + 1] = odd[i];
-        }
-        if (chunk < 64)
-            memset(tile + chunk * 2, 0, 128 - chunk * 2);
-        {
-            uint32_t u = convert_one_tile(tile, (int)tileno);
-            spr_usage[tileno >> 4] |= u;
-        }
-        if (!append_bytes(st, tile, 128)) {
-            neo_zip_fclose(fe);
-            neo_zip_fclose(fo);
-            zip_set_err("tile append failed");
-            return 0;
-        }
-        /* After convert+flash so the bar tracks real CROM work, not just inflate. */
-        if (!prog_bump((uint32_t)chunk * 2u)) {
+        /* After convert+flash so the bar tracks real CROM work. */
+        if (!prog_bump(n)) {
             neo_zip_fclose(fe);
             neo_zip_fclose(fo);
             return 0;
         }
-        tileno++;
-        left -= chunk;
     }
     neo_zip_fclose(fe);
     neo_zip_fclose(fo);
     return 1;
 }
 
+/* Indexed sprites (s_tidx): the distinct tiles as pieces "cu" (converted
+ * like any tiles, their pen usage in "spr", by distinct tile), and the
+ * index as pieces "ci", read by draw_screen. */
+static int stream_member_pieces(neo_zip_t *z, const char *name, uint32_t crc,
+                                uint32_t size, uint32_t *spr_usage, pieces_t *pw)
+{
+    neo_zip_file_t *f;
+    uint32_t block, left = size, tileno = 0;
+    uint8_t *buf = crom_block_alloc(2u, &block);   /* 2 x a 64-multiple */
+
+    if (!buf)
+        return 0;
+    block *= 2u;                                   /* a multiple of 128 */
+    if (!prog_next_file(name))
+        return 0;
+    f = zip_open_member(z, name, crc);
+    if (!f) {
+        zip_set_err("zip member missing");
+        return 0;
+    }
+    while (left) {
+        uint32_t n = left > block ? block : left;
+        int ok;
+        if (neo_zip_fread(f, buf, (int)n) != (int)n) {
+            neo_zip_fclose(f);
+            zip_set_err("tiles short read");
+            return 0;
+        }
+        ok = spr_usage ? crom_put_tiles(buf, n, &tileno, spr_usage, pw)
+                       : pieces_append(pw, buf, n);
+        if (!ok || !prog_bump(n)) {
+            neo_zip_fclose(f);
+            if (!zip_err[0])
+                zip_set_err("tile append failed");
+            return 0;
+        }
+        left -= n;
+    }
+    neo_zip_fclose(f);
+    return 1;
+}
+
+static int ensure_tiles_indexed(neo_zip_t *z, const char *stem, pieces_t *pc,
+                                pieces_t *pi, const uint8_t **spr_out,
+                                uint32_t *spr_sz)
+{
+    char key_c[48], key_i[48], key_spr[48];
+    uint32_t uniq = s_tidx.uniq_sz / 128u;
+    uint32_t spr_usage_sz = ((uniq + 15u) >> 4) * 4u;
+    uint32_t got_spr = 0;
+    const uint8_t *hit_spr;
+    uint32_t *spr_usage;
+    flash_stream_t st;
+    int all_c, all_i;
+
+    make_key(key_c, sizeof(key_c), stem, "cu", NULL);
+    make_key(key_i, sizeof(key_i), stem, "ci", NULL);
+    make_key(key_spr, sizeof(key_spr), stem, "spr", NULL);
+    all_c = pieces_lookup(pc, key_c, s_tidx.uniq_sz, 1);
+    all_i = pieces_lookup(pi, key_i, s_tidx.idx_sz, 1);
+    if (!pc->n || !pi->n) {
+        zip_set_err("ROM too large for flash");
+        return 0;
+    }
+    hit_spr = lookup_data_in_flash(key_spr, &got_spr);
+    if (all_c && all_i && hit_spr && got_spr == spr_usage_sz) {
+        *spr_out = hit_spr;
+        *spr_sz = got_spr;
+        return 1;
+    }
+
+    spr_usage = (uint32_t *)ram_calloc(1, spr_usage_sz);
+    if (!spr_usage) {
+        zip_set_err("OOM staging spr");
+        return 0;
+    }
+    if (!stream_member_pieces(z, TIDX_UNIQ, s_tidx.uniq_crc, s_tidx.uniq_sz,
+                              spr_usage, pc) ||
+        !pieces_complete(pc)) {
+        pieces_abort(pc);
+        if (!zip_err[0])
+            zip_set_err("tiles finish failed");
+        return 0;
+    }
+    if (!stream_member_pieces(z, TIDX_INDEX, s_tidx.idx_crc, s_tidx.idx_sz,
+                              NULL, pi) ||
+        !pieces_complete(pi)) {
+        pieces_abort(pi);
+        if (!zip_err[0])
+            zip_set_err("index finish failed");
+        return 0;
+    }
+
+    if (!prog_next_file("spr"))
+        return 0;
+    memset(&st, 0, sizeof(st));
+    if (!stream_begin(&st, key_spr, spr_usage_sz) ||
+        !append_bytes(&st, spr_usage, spr_usage_sz)) {
+        stream_abort(&st);
+        zip_set_err("ROM too large for flash");
+        return 0;
+    }
+    hit_spr = stream_finish(&st);
+    if (!hit_spr) {
+        zip_set_err("spr finish failed");
+        return 0;
+    }
+    if (!prog_bump(spr_usage_sz))
+        return 0;
+    printf("neo_zip: cached %s (%d pieces) + %s (%d pieces) + %s\n",
+           key_c, pc->n, key_i, pi->n, key_spr);
+    *spr_out = hit_spr;
+    *spr_sz = spr_usage_sz;
+    return 1;
+}
+
 static int ensure_tiles(neo_zip_t *z, const ROM_DEF *drv, const char *stem,
-                        const uint8_t **c_out, uint32_t *c_sz,
+                        pieces_t *pc, pieces_t *pi,
                         const uint8_t **spr_out, uint32_t *spr_sz)
 {
     char key_c[48], key_spr[48];
     uint32_t tiles = drv->romsize[REGION_SPRITES];
     uint32_t spr_usage_sz = (tiles >> 11) * 4u;
-    uint32_t got_c = 0, got_spr = 0;
-    const uint8_t *hit_c, *hit_spr;
+    uint32_t got_spr = 0;
+    const uint8_t *hit_spr;
     uint32_t *spr_usage;
     flash_stream_t st;
-    int i;
+    int i, all_c;
 
     typedef struct {
         const char *even, *odd;
@@ -1231,13 +1874,18 @@ static int ensure_tiles(neo_zip_t *z, const ROM_DEF *drv, const char *stem,
     crom_pair_t pairs[8];
     int np = 0;
 
-    make_key(key_c, sizeof(key_c), stem, "c", NULL);
-    make_key(key_spr, sizeof(key_spr), stem, "spr", NULL);
-    hit_c = lookup_data_in_flash(key_c, &got_c);
+    if (s_tidx.on)
+        return ensure_tiles_indexed(z, stem, pc, pi, spr_out, spr_sz);
+
+    make_key(key_c, sizeof(key_c), stem, s_crom_lin ? "cl" : "c", NULL);
+    make_key(key_spr, sizeof(key_spr), stem, s_crom_lin ? "sprl" : "spr", NULL);
+    all_c = pieces_lookup(pc, key_c, tiles, 1);
+    if (!pc->n) {
+        zip_set_err("ROM too large for flash");
+        return 0;
+    }
     hit_spr = lookup_data_in_flash(key_spr, &got_spr);
-    if (hit_c && got_c == tiles && hit_spr && got_spr == spr_usage_sz) {
-        *c_out = hit_c;
-        *c_sz = got_c;
+    if (all_c && hit_spr && got_spr == spr_usage_sz) {
         *spr_out = hit_spr;
         *spr_sz = got_spr;
         return 1;
@@ -1313,22 +1961,65 @@ static int ensure_tiles(neo_zip_t *z, const ROM_DEF *drv, const char *stem,
         return 0;
     }
 
-    memset(&st, 0, sizeof(st));
-    if (!stream_begin(&st, key_c, tiles)) {
-        zip_set_err("ROM too large for flash");
-        return 0;
-    }
-    for (i = 0; i < np; i++) {
-        uint32_t tile_base = pairs[i].dest / 128u;
-        if (!stream_crom_pair(z, pairs[i].even, pairs[i].ecrc,
-                              pairs[i].odd, pairs[i].ocrc,
-                              pairs[i].size, spr_usage, tile_base, &st)) {
-            stream_abort(&st);
-            return 0;
+    {
+        /* The region in address order: each pair whole, or (s_crom_split)
+         * a 2 MiB chip's halves 0x400000 apart; gaps are empty tiles. */
+        struct { int pair; uint32_t skip, len, dest; } seg[16];
+        int ns = 0, a, b;
+        uint32_t pos = 0;
+
+        for (i = 0; i < np; i++) {
+            if (s_crom_split && pairs[i].size == 0x200000u) {
+                seg[ns].pair = i; seg[ns].skip = 0; seg[ns].len = 0x100000u;
+                seg[ns++].dest = pairs[i].dest;
+                seg[ns].pair = i; seg[ns].skip = 0x100000u; seg[ns].len = 0x100000u;
+                seg[ns++].dest = pairs[i].dest + 0x400000u;
+            } else {
+                seg[ns].pair = i; seg[ns].skip = 0; seg[ns].len = pairs[i].size;
+                seg[ns++].dest = pairs[i].dest;
+            }
+        }
+        for (a = 0; a < ns; a++)
+            for (b = a + 1; b < ns; b++)
+                if (seg[b].dest < seg[a].dest) {
+                    typeof(seg[0]) tmp = seg[a];
+                    seg[a] = seg[b];
+                    seg[b] = tmp;
+                }
+        for (a = 0; a <= ns; a++) {
+            uint32_t until = a < ns ? seg[a].dest : tiles;
+            if (until < pos) {
+                pieces_abort(pc);
+                zip_set_err("CROM layout overlap");
+                return 0;
+            }
+            while (pos < until) {            /* empty tiles up to the next chip */
+                uint8_t zero[128];
+                uint32_t tileno = pos / 128u;
+                memset(zero, 0, sizeof(zero));
+                spr_usage[tileno >> 4] |= convert_one_tile(zero, (int)tileno);
+                if (!pieces_append(pc, zero, 128) || !prog_bump(128)) {
+                    pieces_abort(pc);
+                    if (!zip_err[0])
+                        zip_set_err("tile append failed");
+                    return 0;
+                }
+                pos += 128u;
+            }
+            if (a == ns)
+                break;
+            if (!stream_crom_pair(z, pairs[seg[a].pair].even, pairs[seg[a].pair].ecrc,
+                                  pairs[seg[a].pair].odd, pairs[seg[a].pair].ocrc,
+                                  seg[a].skip, seg[a].len, spr_usage,
+                                  seg[a].dest / 128u, pc)) {
+                pieces_abort(pc);
+                return 0;
+            }
+            pos = seg[a].dest + seg[a].len * 2u;
         }
     }
-    hit_c = stream_finish(&st);
-    if (!hit_c) {
+    if (!pieces_complete(pc)) {
+        pieces_abort(pc);
         zip_set_err("tiles finish failed");
         return 0;
     }
@@ -1349,9 +2040,7 @@ static int ensure_tiles(neo_zip_t *z, const ROM_DEF *drv, const char *stem,
     }
     if (!prog_bump(spr_usage_sz))
         return 0;
-    printf("neo_zip: cached %s + %s\n", key_c, key_spr);
-    *c_out = hit_c;
-    *c_sz = tiles;
+    printf("neo_zip: cached %s (%d pieces) + %s\n", key_c, pc->n, key_spr);
     *spr_out = hit_spr;
     *spr_sz = spr_usage_sz;
     return 1;
@@ -1380,9 +2069,17 @@ int neo_zip_flash_load(const char *zip_path)
     char game_id[32];
     const ROM_DEF *drv;
     neo_zip_t *z;
-    const uint8_t *p, *m, *v, *s, *gfix, *c, *spr;
-    uint32_t p_sz, m_sz, v_sz, s_sz, g_sz, c_sz, spr_sz;
+    const uint8_t *s, *gfix, *spr;
+    uint32_t s_sz, g_sz, spr_sz;
     uint32_t scratch_need;
+    static const uint8_t *p_piece[1], *m_piece[1];
+    pieces_t pp, pm, pv, pc, pi;
+
+    pieces_init(&pp, p_piece, 1);
+    pieces_init(&pm, m_piece, 1);
+    pieces_init(&pv, neo_pcm_piece, (int)NEO_PCM_PIECES);
+    pieces_init(&pc, neo_tile_piece, (int)NEO_TILE_PIECES);
+    pieces_init(&pi, neo_tidx_piece, (int)NEO_TIDX_PIECES);
 
     zip_err[0] = 0;
     if (!zip_path || !zip_path[0]) {
@@ -1430,7 +2127,7 @@ int neo_zip_flash_load(const char *zip_path)
                (unsigned)s_prog_done, (unsigned)s_prog_total,
                (unsigned)s_prog_steps);
         if (max_game && weight > max_game) {
-            printf("neo_zip: game needs %u bytes, max %u "
+            printf("neo_zip: game needs at least %u bytes, max %u "
                    "(usable=%u bios+ro reserved)\n",
                    (unsigned)weight, (unsigned)max_game,
                    (unsigned)flash_cache_usable_size());
@@ -1457,14 +2154,16 @@ int neo_zip_flash_load(const char *zip_path)
 
     printf("neo_zip: loading %s → neogeo/%s/*\n", zip_path, stem);
 
+    /* The program first: the largest blob still cached whole (C and V are
+     * pieces, neo_pieces.h) needs one contiguous run that avoids every
+     * blob mapped this session (the firmware never erases one in use), so
+     * it goes while only the core's .ro is. Then the tiles, then the rest.
+     * The spr staging is dropped by the scratch refresh before the sfix
+     * staging is taken. */
     if (!ensure_raw_region(z, drv, stem, "p2", REGION_MAIN_CPU_CARTRIDGE,
-                           drv->romsize[REGION_MAIN_CPU_CARTRIDGE], &p, &p_sz) ||
-        !ensure_raw_region(z, drv, stem, "m", REGION_AUDIO_CPU_CARTRIDGE,
-                           drv->romsize[REGION_AUDIO_CPU_CARTRIDGE], &m, &m_sz) ||
-        !ensure_raw_region(z, drv, stem, "v", REGION_AUDIO_DATA_1,
-                           drv->romsize[REGION_AUDIO_DATA_1], &v, &v_sz) ||
-        !ensure_sfix(z, drv, stem, &s, &s_sz, &gfix, &g_sz)) {
-        printf("neo_zip: fail before tiles: %s (RAM free=%u)\n",
+                           drv->romsize[REGION_MAIN_CPU_CARTRIDGE], 0, &pp) ||
+        !ensure_tiles(z, drv, stem, &pc, &pi, &spr, &spr_sz)) {
+        printf("neo_zip: fail p/tiles: %s (RAM free=%u)\n",
                zip_err, (unsigned)ram_get_free_size());
         neo_zip_close(z);
         neo_zip_set_scratch(NULL, 0);
@@ -1472,16 +2171,18 @@ int neo_zip_flash_load(const char *zip_path)
         return 0;
     }
 
-    /* sfix/gfix staging (~132 KiB) must be dropped before spr_usage
-     * (64 KiB): together with inflate scratch they exceed residual RAM_EMU. */
     if (!refresh_zip_scratch(scratch_need)) {
         neo_zip_close(z);
         ram_init();
         return 0;
     }
 
-    if (!ensure_tiles(z, drv, stem, &c, &c_sz, &spr, &spr_sz)) {
-        printf("neo_zip: fail tiles: %s (RAM free=%u)\n",
+    if (!ensure_raw_region(z, drv, stem, "m", REGION_AUDIO_CPU_CARTRIDGE,
+                           drv->romsize[REGION_AUDIO_CPU_CARTRIDGE], 0, &pm) ||
+        !ensure_raw_region(z, drv, stem, "v", REGION_AUDIO_DATA_1,
+                           drv->romsize[REGION_AUDIO_DATA_1], 1, &pv) ||
+        !ensure_sfix(z, drv, stem, &s, &s_sz, &gfix, &g_sz)) {
+        printf("neo_zip: fail after tiles: %s (RAM free=%u)\n",
                zip_err, (unsigned)ram_get_free_size());
         neo_zip_close(z);
         neo_zip_set_scratch(NULL, 0);
@@ -1497,8 +2198,11 @@ int neo_zip_flash_load(const char *zip_path)
     if (s_prog_steps)
         prog_finish();
 
-    if (!neo_rom_bind_regions(game_id, p, p_sz, m, m_sz, v, v_sz,
-                              s, s_sz, gfix, g_sz, c, c_sz, spr, spr_sz)) {
+    neo_rom_set_pieces(pc.n, pv.n);
+    neo_rom_set_tile_index(s_tidx.on ? pi.n : 0);
+    if (!neo_rom_bind_regions(game_id, pp.piece[0], pp.total, pm.piece[0], pm.total,
+                              pv.piece[0], pv.total, s, s_sz, gfix, g_sz,
+                              pc.piece[0], drv->romsize[REGION_SPRITES], spr, spr_sz)) {
         printf("neo_zip: bind failed: %s\n", gno_flash_last_error());
         zip_set_err(gno_flash_last_error());
         return 0;
@@ -1576,21 +2280,20 @@ static int neo_parse_header(FILE *f, neo_hdr_sizes_t *sz, uint32_t *file_sz)
 
 static int neo_ensure_raw(FILE *f, const char *stem, const char *suf,
                           const char *label, uint32_t file_off, uint32_t expect,
-                          const uint8_t **out_ptr, uint32_t *out_sz)
+                          int split, pieces_t *pw)
 {
     char key[48];
-    uint32_t got = 0;
-    const uint8_t *hit;
-    flash_stream_t st;
     uint8_t buf[4096];
     uint32_t left;
 
     make_key(key, sizeof(key), stem, suf, "neo");
-    hit = lookup_data_in_flash(key, &got);
-    if (hit && got == expect) {
-        *out_ptr = hit;
-        *out_sz = got;
+    if (pieces_lookup(pw, key, expect, split)) {
+        prog_credit_hit(expect);
         return 1;
+    }
+    if (!pw->n) {
+        zip_set_err("ROM too large for flash");
+        return 0;
     }
     if (!prog_next_file(label))
         return 0;
@@ -1598,38 +2301,33 @@ static int neo_ensure_raw(FILE *f, const char *stem, const char *suf,
         zip_set_err("neo seek failed");
         return 0;
     }
-    memset(&st, 0, sizeof(st));
-    if (!stream_begin(&st, key, expect)) {
-        zip_set_err("ROM too large for flash");
-        return 0;
-    }
     left = expect;
     while (left) {
         uint32_t n = left > sizeof(buf) ? (uint32_t)sizeof(buf) : left;
         if (fread(buf, 1, n, f) != n) {
-            stream_abort(&st);
+            pieces_abort(pw);
             zip_set_err("neo short read");
             return 0;
         }
-        if (!append_bytes(&st, buf, n)) {
-            stream_abort(&st);
-            zip_set_err("flash append failed");
+        if (!pieces_append(pw, buf, n)) {
+            pieces_abort(pw);
+            if (!zip_err[0])
+                zip_set_err("flash append failed");
             return 0;
         }
         if (!prog_bump(n)) {
-            stream_abort(&st);
+            pieces_abort(pw);
             return 0;
         }
         left -= n;
     }
-    hit = stream_finish(&st);
-    if (!hit) {
+    if (!pieces_complete(pw)) {
+        pieces_abort(pw);
         zip_set_err("flash finish failed");
         return 0;
     }
-    printf("neo_neo: cached %s (%u)\n", key, (unsigned)expect);
-    *out_ptr = hit;
-    *out_sz = expect;
+    printf("neo_neo: cached %s (%u, %d piece%s)\n", key, (unsigned)expect,
+           pw->n, pw->n == 1 ? "" : "s");
     return 1;
 }
 
@@ -1649,6 +2347,7 @@ static int neo_ensure_sfix(FILE *f, const char *stem, uint32_t file_off,
     hit_s = lookup_data_in_flash(key_s, &got_s);
     hit_g = lookup_data_in_flash(key_g, &got_g);
     if (hit_s && got_s == sfix_sz && hit_g && got_g == gfix_sz) {
+        prog_credit_hit(sfix_sz + gfix_sz);
         *s_out = hit_s;
         *s_sz = sfix_sz;
         *g_out = hit_g;
@@ -1662,25 +2361,34 @@ static int neo_ensure_sfix(FILE *f, const char *stem, uint32_t file_off,
         zip_set_err("neo sfix seek");
         return 0;
     }
-    sfix_buf = (uint8_t *)ram_malloc(sfix_sz);
-    gfix_usage = (uint8_t *)ram_malloc(gfix_sz);
-    if (!sfix_buf || !gfix_usage) {
-        zip_set_err("OOM staging sfix");
-        return 0;
-    }
-    memset(gfix_usage, 0, gfix_sz);
-    if (!neo_read_fully(f, sfix_buf, sfix_sz)) {
-        zip_set_err("neo sfix read");
-        return 0;
-    }
-    convert_sfix_inplace(sfix_buf, (int)sfix_sz, gfix_usage);
-
-    memset(&st, 0, sizeof(st));
-    if (!stream_begin(&st, key_s, sfix_sz) ||
-        !append_bytes(&st, sfix_buf, sfix_sz)) {
-        stream_abort(&st);
-        zip_set_err("ROM too large for flash");
-        return 0;
+    /* In blocks, as ensure_sfix (zip). */
+    {
+        uint32_t blk = sfix_sz < SFIX_BLOCK ? sfix_sz : SFIX_BLOCK, off, n;
+        sfix_buf = (uint8_t *)ram_malloc(blk);
+        gfix_usage = (uint8_t *)ram_calloc(1, gfix_sz);
+        if (!sfix_buf || !gfix_usage) {
+            zip_set_err("OOM staging sfix");
+            return 0;
+        }
+        memset(&st, 0, sizeof(st));
+        if (!stream_begin(&st, key_s, sfix_sz)) {
+            zip_set_err("ROM too large for flash");
+            return 0;
+        }
+        for (off = 0; off < sfix_sz; off += n) {
+            n = sfix_sz - off < blk ? sfix_sz - off : blk;
+            if (!neo_read_fully(f, sfix_buf, n)) {
+                stream_abort(&st);
+                zip_set_err("neo sfix read");
+                return 0;
+            }
+            convert_sfix_inplace(sfix_buf, (int)n, gfix_usage + (off >> 5));
+            if (!append_bytes(&st, sfix_buf, n)) {
+                stream_abort(&st);
+                zip_set_err("ROM too large for flash");
+                return 0;
+            }
+        }
     }
     hit_s = stream_finish(&st);
     if (!hit_s) {
@@ -1713,13 +2421,14 @@ static int neo_ensure_sfix(FILE *f, const char *stem, uint32_t file_off,
 }
 
 static int neo_ensure_tiles(FILE *f, const char *stem, uint32_t file_off,
-                            uint32_t tiles, const uint8_t **c_out, uint32_t *c_sz,
+                            uint32_t tiles, pieces_t *pc,
                             const uint8_t **spr_out, uint32_t *spr_sz)
 {
     char key_c[48], key_spr[48];
     uint32_t spr_usage_sz = (tiles >> 11) * 4u;
-    uint32_t got_c = 0, got_spr = 0;
-    const uint8_t *hit_c, *hit_spr;
+    uint32_t got_spr = 0;
+    const uint8_t *hit_spr;
+    int all_c;
     uint32_t *spr_usage;
     flash_stream_t st;
     uint32_t tileno = 0;
@@ -1727,11 +2436,13 @@ static int neo_ensure_tiles(FILE *f, const char *stem, uint32_t file_off,
 
     make_key(key_c, sizeof(key_c), stem, "c", "neo");
     make_key(key_spr, sizeof(key_spr), stem, "spr", "neo");
-    hit_c = lookup_data_in_flash(key_c, &got_c);
+    all_c = pieces_lookup(pc, key_c, tiles, 1);
+    if (!pc->n) {
+        zip_set_err("ROM too large for flash");
+        return 0;
+    }
     hit_spr = lookup_data_in_flash(key_spr, &got_spr);
-    if (hit_c && got_c == tiles && hit_spr && got_spr == spr_usage_sz) {
-        *c_out = hit_c;
-        *c_sz = tiles;
+    if (all_c && hit_spr && got_spr == spr_usage_sz) {
         *spr_out = hit_spr;
         *spr_sz = spr_usage_sz;
         return 1;
@@ -1750,43 +2461,41 @@ static int neo_ensure_tiles(FILE *f, const char *stem, uint32_t file_off,
         return 0;
     }
 
-    memset(&st, 0, sizeof(st));
-    if (!stream_begin(&st, key_c, tiles)) {
-        zip_set_err("ROM too large for flash");
-        return 0;
-    }
-
-    /* .neo C is already byte-interleaved (c1/c2); each tile is 128 B. */
-    left = tiles;
-    while (left) {
-        uint8_t tile[128];
-        uint32_t u;
-        if (left < 128) {
-            stream_abort(&st);
+    /* .neo C is already byte-interleaved (c1/c2); each tile is 128 B.
+     * Read a block at a time (crom_block_alloc), not a tile. */
+    {
+        uint32_t block;
+        uint8_t *buf = crom_block_alloc(2u, &block);   /* 2 x 64-multiple */
+        if (!buf)
+            return 0;
+        block *= 2u;                                   /* a multiple of 128 */
+        if (tiles & 127u) {
             zip_set_err("neo crom truncated");
             return 0;
         }
-        if (fread(tile, 1, 128, f) != 128) {
-            stream_abort(&st);
-            zip_set_err("neo crom short");
-            return 0;
+        left = tiles;
+        while (left) {
+            uint32_t n = left > block ? block : left;
+            if (fread(buf, 1, n, f) != n) {
+                pieces_abort(pc);
+                zip_set_err("neo crom short");
+                return 0;
+            }
+            if (!crom_put_tiles(buf, n, &tileno, spr_usage, pc)) {
+                pieces_abort(pc);
+                if (!zip_err[0])
+                    zip_set_err("tile append failed");
+                return 0;
+            }
+            if (!prog_bump(n)) {
+                pieces_abort(pc);
+                return 0;
+            }
+            left -= n;
         }
-        u = convert_one_tile(tile, (int)tileno);
-        spr_usage[tileno >> 4] |= u;
-        if (!append_bytes(&st, tile, 128)) {
-            stream_abort(&st);
-            zip_set_err("tile append failed");
-            return 0;
-        }
-        if (!prog_bump(128)) {
-            stream_abort(&st);
-            return 0;
-        }
-        tileno++;
-        left -= 128;
     }
-    hit_c = stream_finish(&st);
-    if (!hit_c) {
+    if (!pieces_complete(pc)) {
+        pieces_abort(pc);
         zip_set_err("tiles finish failed");
         return 0;
     }
@@ -1807,9 +2516,7 @@ static int neo_ensure_tiles(FILE *f, const char *stem, uint32_t file_off,
     }
     if (!prog_bump(spr_usage_sz))
         return 0;
-    printf("neo_neo: cached %s + %s\n", key_c, key_spr);
-    *c_out = hit_c;
-    *c_sz = tiles;
+    printf("neo_neo: cached %s (%d pieces) + %s\n", key_c, pc->n, key_spr);
     *spr_out = hit_spr;
     *spr_sz = spr_usage_sz;
     return 1;
@@ -1823,9 +2530,15 @@ int neo_neo_flash_load(const char *neo_path)
     uint32_t off_p, off_s, off_m, off_v, off_c;
     uint32_t gfix_sz, spr_sz_expect;
     FILE *f;
-    const uint8_t *p, *m, *v, *s, *gfix, *c, *spr;
-    uint32_t p_sz, m_sz, v_sz, s_sz, g_sz, c_sz, spr_sz;
+    const uint8_t *s, *gfix, *spr;
+    uint32_t s_sz, g_sz, spr_sz;
+    static const uint8_t *p_piece[1], *m_piece[1];
+    pieces_t pp, pm, pv, pc;
 
+    pieces_init(&pp, p_piece, 1);
+    pieces_init(&pm, m_piece, 1);
+    pieces_init(&pv, neo_pcm_piece, (int)NEO_PCM_PIECES);
+    pieces_init(&pc, neo_tile_piece, (int)NEO_TILE_PIECES);
     zip_err[0] = 0;
     if (!neo_path || !neo_path[0]) {
         zip_set_err("no path");
@@ -1866,42 +2579,45 @@ int neo_neo_flash_load(const char *neo_path)
     s_prog_last_pct = 0xff;
     s_prog_hdr[0] = 0;
 
-    if (!key_hit(stem, "p2", sz.p, "neo"))
-        s_prog_steps++;
-    else
-        s_prog_done += sz.p;
-    if (!key_hit(stem, "m", sz.m, "neo"))
-        s_prog_steps++;
-    else
-        s_prog_done += sz.m;
-    if (!key_hit(stem, "v", sz.v, "neo"))
-        s_prog_steps++;
-    else
-        s_prog_done += sz.v;
-    if (!(key_hit(stem, "s", sz.s, "neo") &&
-          key_hit(stem, "gfix", gfix_sz, "neo")))
-        s_prog_steps = (uint8_t)(s_prog_steps + 2);
-    else
-        s_prog_done += sz.s + gfix_sz;
-    if (!(key_hit(stem, "c", sz.c, "neo") &&
-          key_hit(stem, "spr", spr_sz_expect, "neo")))
-        s_prog_steps = (uint8_t)(s_prog_steps + 2);
-    else
-        s_prog_done += sz.c + spr_sz_expect;
+    /* As prog_plan: the other blobs are looked up only once the sprite
+     * chips are cached. */
+    {
+        int hit_p = key_hit(stem, "p2", sz.p, "neo");
+        int hit_c = hit_p && key_hit_pieces(stem, "c", sz.c, "neo") &&
+                    key_hit(stem, "spr", spr_sz_expect, "neo");
+        s_prog_credit_hits = !hit_c;
+        if (!hit_p)
+            s_prog_steps++;
+        else
+            s_prog_done += sz.p;
+        if (!(hit_c && key_hit(stem, "m", sz.m, "neo")))
+            s_prog_steps++;
+        else
+            s_prog_done += sz.m;
+        if (!(hit_c && key_hit_pieces(stem, "v", sz.v, "neo")))
+            s_prog_steps++;
+        else
+            s_prog_done += sz.v;
+        if (!(hit_c && key_hit(stem, "s", sz.s, "neo") &&
+              key_hit(stem, "gfix", gfix_sz, "neo")))
+            s_prog_steps = (uint8_t)(s_prog_steps + 2);
+        else
+            s_prog_done += sz.s + gfix_sz;
+        if (!hit_c)
+            s_prog_steps = (uint8_t)(s_prog_steps + 2);
+        else
+            s_prog_done += sz.c + spr_sz_expect;
+    }
     if (s_prog_done > s_prog_total)
         s_prog_done = s_prog_total;
 
     if (s_prog_steps) {
 #ifndef HOST_BUILD
         {
-            uint32_t weight =
-                flash_align_erase(sz.p) + flash_align_erase(sz.m) +
-                flash_align_erase(sz.v) + flash_align_erase(sz.s) +
-                flash_align_erase(gfix_sz) + flash_align_erase(sz.c) +
-                flash_align_erase(spr_sz_expect);
+            uint32_t weight = neo_flash_min_bytes(sz.p, sz.m, sz.v, sz.s, sz.c);
             uint32_t max_game = neo_flash_max_game_bytes();
             if (max_game && weight > max_game) {
-                printf("neo_neo: game needs %u bytes, max %u\n",
+                printf("neo_neo: game needs at least %u bytes, max %u\n",
                        (unsigned)weight, (unsigned)max_game);
                 zip_set_err("ROM too large for flash");
                 fclose(f);
@@ -1919,21 +2635,23 @@ int neo_neo_flash_load(const char *neo_path)
 
     ram_init();
 
-    if (!neo_ensure_raw(f, stem, "p2", "prom", off_p, sz.p, &p, &p_sz) ||
-        !neo_ensure_raw(f, stem, "m", "mrom", off_m, sz.m, &m, &m_sz) ||
-        !neo_ensure_raw(f, stem, "v", "vrom", off_v, sz.v, &v, &v_sz) ||
-        !neo_ensure_sfix(f, stem, off_s, sz.s, &s, &s_sz, &gfix, &g_sz)) {
-        printf("neo_neo: fail before tiles: %s\n", zip_err);
+    /* The program first, then the tiles, as in the zip path
+     * (neo_zip_flash_load). */
+    if (!neo_ensure_raw(f, stem, "p2", "prom", off_p, sz.p, 0, &pp) ||
+        !neo_ensure_tiles(f, stem, off_c, sz.c, &pc, &spr, &spr_sz)) {
+        printf("neo_neo: fail p/tiles: %s\n", zip_err);
         fclose(f);
         ram_init();
         return 0;
     }
 
-    /* Drop sfix staging before spr_usage (same as zip path). */
+    /* Drop the spr staging before the sfix staging (same as zip path). */
     ram_init();
 
-    if (!neo_ensure_tiles(f, stem, off_c, sz.c, &c, &c_sz, &spr, &spr_sz)) {
-        printf("neo_neo: fail tiles: %s\n", zip_err);
+    if (!neo_ensure_raw(f, stem, "m", "mrom", off_m, sz.m, 0, &pm) ||
+        !neo_ensure_raw(f, stem, "v", "vrom", off_v, sz.v, 1, &pv) ||
+        !neo_ensure_sfix(f, stem, off_s, sz.s, &s, &s_sz, &gfix, &g_sz)) {
+        printf("neo_neo: fail after tiles: %s\n", zip_err);
         fclose(f);
         ram_init();
         return 0;
@@ -1945,8 +2663,10 @@ int neo_neo_flash_load(const char *neo_path)
         prog_finish();
 
     /* Stem is the cache key / soft game id (no chip-name detect). */
-    if (!neo_rom_bind_regions(stem, p, p_sz, m, m_sz, v, v_sz, s, s_sz, gfix,
-                              g_sz, c, c_sz, spr, spr_sz)) {
+    neo_rom_set_pieces(pc.n, pv.n);
+    if (!neo_rom_bind_regions(stem, pp.piece[0], pp.total, pm.piece[0], pm.total,
+                              pv.piece[0], pv.total, s, s_sz, gfix, g_sz,
+                              pc.piece[0], pc.total, spr, spr_sz)) {
         printf("neo_neo: bind failed: %s\n", gno_flash_last_error());
         zip_set_err(gno_flash_last_error());
         return 0;
