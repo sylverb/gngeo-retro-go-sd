@@ -963,9 +963,14 @@ static void liveness(void)
         }
 }
 
+#ifdef HOST_BUILD
+#define NEO_RUNNER
+#define RH static
+#else
 #define NEO_RUNNER __attribute__((section(".ram_idle"), noinline))
-#define AI static inline __attribute__((always_inline))
 #define RH static __attribute__((section(".ram_idle"), noinline))    /* runner helpers: RAM, called */
+#endif
+#define AI static inline __attribute__((always_inline))
 
 RH uint32_t stk_rd(const uint8_t *sb, unsigned int a, unsigned int sz)
 {

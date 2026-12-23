@@ -4313,7 +4313,11 @@ unsigned int neo_z80_icount;     /* instructions executed (PROF/cpi) */
 #define NEO_Z80_IDLE 1
 #endif
 #if NEO_Z80_IDLE
+#ifdef HOST_BUILD
+#define Z80I_COLD
+#else
 #define Z80I_COLD __attribute__((section(".neo_flash.z80idle"), noinline))
+#endif
 #define Z80I_NONE 0xffffffffu
 unsigned int neo_z80i_head = Z80I_NONE;
 unsigned int neo_z80i_skipped, neo_z80i_skips, neo_z80i_arms, neo_z80i_rejects;
